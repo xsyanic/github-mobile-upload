@@ -1,0 +1,112 @@
+# by @xsyanic
+name: Unzip
+
+on:
+  push:
+    paths:
+      - '*.[zZ][iI][pP]'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unzip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unzip:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Replace repository with ZIP
+        shell: bash
+        env:
+          ACTOR_NAME: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+
+          tmp="$RUNNER_TEMP/unzip"
+          mkdir -p "$tmp"
+
+          msg="$RUNNER_TEMP/commit-message"
+          git log -1 --format=%B > "$msg"
+
+          zips=(*.[zZ][iI][pP])
+
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one ZIP in repository root, found ${#zips[@]}"
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/source.zip"
+          cp -- "${zips[0]}" "$archive"
+
+          unzip -tq "$archive"
+
+          while IFS= read -r entry; do
+            path=${entry//\\//}
+            lower=${path,,}
+
+            if [[ "$path" == /* ||
+                  "$path" =~ ^[A-Za-z]: ||
+                  "/$path/" == *'/../'* ||
+                  "/$lower/" == *'/.git/'* ]]; then
+              echo "::error::Unsafe ZIP entry: $entry"
+              exit 1
+            fi
+          done < <(unzip -Z1 "$archive")
+
+          unzip -q "$archive" -d "$tmp"
+
+          rm -rf "$tmp/__MACOSX"
+          find "$tmp" -name .git -prune -exec rm -rf {} +
+          find "$tmp" -name .DS_Store -delete
+
+          # Detect a single wrapper directory
+          src="$tmp"
+          top=("$tmp"/*)
+
+          if [[ ${#top[@]} -eq 1 && -d "${top[0]}" && ! -L "${top[0]}" && "$(basename "${top[0]}")" != ".github" ]]; then
+            src="${top[0]}"
+          fi
+
+          # Delete this workflow from the replacement
+          rm -f "$src/.github/workflows/unzip.yml"
+
+          if [[ -z "$(find "$src" -type f -print -quit)" ]]; then
+            echo "::error::ZIP contains no files."
+            exit 1
+          fi
+
+          # Create completely fresh history
+          git switch --orphan fresh
+          git rm -rfq --ignore-unmatch .
+          git clean -ffdxq
+
+          # Replace everything with ZIP contents
+          cp -a "$src"/. .
+
+          # Ensure workflow cannot survive
+          rm -f .github/workflows/unzip.yml
+
+          git add -A -f
+
+          git config user.name "$ACTOR_NAME"
+          git config user.email "${ACTOR_ID}+${ACTOR_NAME}@users.noreply.github.com"
+
+          # Preserve original uploading commit message
+          git commit --allow-empty -q --cleanup=verbatim -F "$msg"
+
+          # Completely replace remote history
+          git push --force origin "HEAD:${GITHUB_REF_NAME}"
